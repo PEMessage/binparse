@@ -32,4 +32,8 @@ echo "=== 7. tr31 ==="
 "$SCRIPT_DIR/test/gen_tr31.py" | uv run --script "$PARSER" -s tr31 show -c none
 
 echo ""
+echo "=== 8. mibib ==="
+"$SCRIPT_DIR/test/gen_mibib.py" | uv run --script "$PARSER" -s mibib show --no-show-xxd -c none
+
+echo ""
 echo "=== All tests passed ==="

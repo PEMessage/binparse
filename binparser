@@ -42,9 +42,19 @@ from functools import cache
 
 from hachoir.core.endian import BIG_ENDIAN, LITTLE_ENDIAN
 from hachoir.core.log import log as _hachoir_log
+from hachoir.core.text_handler import textHandler, hexadecimal
 from hachoir.core.tools import createDict
 from hachoir.field import Enum
-from hachoir.field import Field, FieldSet, RawBytes, String, UInt8, UInt16, UInt32
+from hachoir.field import (
+    Field,
+    FieldSet,
+    ParserError,
+    RawBytes,
+    String,
+    UInt8,
+    UInt16,
+    UInt32,
+)
 from hachoir.parser import Parser
 from hachoir.stream import StringInputStream
 from hachoir.parser.container import asn1
@@ -385,10 +395,168 @@ class TR31KeyBlock(FieldSet):
             yield String(self, "authenticator", mac_chars, charset="ASCII")
 
 
-PARSERS: dict[str, type[Parser]] = {
+# --- Fifth parser: Qualcomm MIBIB partition table -----------------------------
+# MIBIB ("Multi-Image Boot Information Block") is a 2048-byte-page-aligned
+# flash metadata block used by QCA IPQ bootloaders.  A partition normally
+# carries two copies of the block (one per flash erase block).
+#
+# Upstream references (pinned GitHub permalinks for verification):
+#   QSDK tools/pack.py MIBIB Header/Table/Entry definitions:
+#   https://github.com/1980490718/u-boot-2016/blob/36378babfcaf405e2f848b3cc159a3d3d6be854c/tools/pack.py#L240-L337
+#   gl-inet/uboot-ipq60xx QSDK pack.py:
+#   https://github.com/gl-inet/uboot-ipq60xx/blob/794cd40e186cc66ff97701f690759d6be2cc857e/tools/pack.py#L212-L308
+#   Independent MIBIB table parser (magic, format, partition fields):
+#   https://github.com/bkerler/edl/blob/fff63bc9599b7d1e9508a273c0eebe8ed6129548/qc_nand_extract.py#L33-L233
+
+MIBIB_HEADER_MAGIC = b"\xac\x9f\x56\xfe\x7a\x12\x7f\xcd"
+MIBIB_PART_TABLE_MAGIC = b"\xaa\x73\xee\x55\xdb\xbd\x5e\xe3"
+MIBIB_AUX_TABLE_MAGIC = b"\x9a\x1b\x7d\xaa\xbc\x48\x7d\x1f"
+MIBIB_FOOTER_MAGIC = b"\xa1\xbe\x41\x9d\xea\xd2\xde\xf1"
+MIBIB_PAGE_SIZE = 0x800
+MIBIB_TABLE_SIZE = 0x800
+MIBIB_FOOTER_OFFSET = 0x1800
+MIBIB_BLOCK_PREFIX_SIZE = MIBIB_FOOTER_OFFSET + 0x10
+MIBIB_MAX_ENTRIES = 32
+
+
+class MIBIBPaddedString(String):
+    """Fixed-width NUL-padded ASCII name (e.g. ``0:SBL1``)."""
+
+    def createValue(self, human: bool = True):
+        return super().createValue(human).rstrip("\0")
+
+
+class MIBIBHeader(FieldSet):
+    """MIBIB block header at offset 0x0000, padded to the 0x800 page."""
+
+    def createFields(self) -> GeneratorType:
+        yield textHandler(UInt32(self, "magic1"), hexadecimal)
+        yield textHandler(UInt32(self, "magic2"), hexadecimal)
+        yield UInt32(self, "version")
+        yield UInt32(self, "age")
+        yield RawBytes(self, "padding", MIBIB_PAGE_SIZE - 16)
+
+
+class MIBIBEntry(FieldSet):
+    """One MIBIB partition entry (28 bytes, little-endian)."""
+
+    def createFields(self) -> GeneratorType:
+        yield MIBIBPaddedString(self, "name", 16, charset="ASCII")
+        yield textHandler(UInt32(self, "offset"), hexadecimal)
+        yield textHandler(UInt32(self, "length"), hexadecimal)
+        yield textHandler(UInt8(self, "attr1"), hexadecimal)
+        yield textHandler(UInt8(self, "attr2"), hexadecimal)
+        yield textHandler(UInt8(self, "attr3"), hexadecimal)
+        yield textHandler(UInt8(self, "which_flash"), hexadecimal)
+
+
+class MIBIBTable(FieldSet):
+    """One 0x800-byte MIBIB table page: header, entries, and padding."""
+
+    def createFields(self) -> GeneratorType:
+        yield textHandler(UInt32(self, "magic1"), hexadecimal)
+        yield textHandler(UInt32(self, "magic2"), hexadecimal)
+        yield UInt32(self, "version")
+        yield UInt32(self, "numparts")
+
+        count = self["numparts"].value
+        if count > MIBIB_MAX_ENTRIES:
+            raise ParserError(
+                "Invalid MIBIB entry count %d (max %d)" % (count, MIBIB_MAX_ENTRIES)
+            )
+        for _ in range(count):
+            yield MIBIBEntry(self, "entry[]")
+
+        consumed = 16 + count * 28
+        if consumed < MIBIB_TABLE_SIZE:
+            yield RawBytes(self, "padding", MIBIB_TABLE_SIZE - consumed)
+
+
+class MIBIBFooter(FieldSet):
+    """MIBIB block footer/checksum page header at offset 0x1800 (16 bytes)."""
+
+    def createFields(self) -> GeneratorType:
+        yield textHandler(UInt32(self, "magic1"), hexadecimal)
+        yield textHandler(UInt32(self, "magic2"), hexadecimal)
+        yield UInt32(self, "version")
+        yield textHandler(UInt32(self, "checksum"), hexadecimal)
+
+
+class MIBIBBlock(FieldSet):
+    """One complete MIBIB copy: header, two tables, footer, and padding."""
+
+    def __init__(self, parent, name, block_size: int):
+        super().__init__(parent, name)
+        self._block_size = block_size
+
+    def createFields(self) -> GeneratorType:
+        # 0x0000: MIBIB header + page padding (0x800)
+        yield MIBIBHeader(self, "header")
+        # 0x0800: partition table (offset/length in flash block units)
+        yield MIBIBTable(self, "partitions")
+        # 0x1000: second table (same entry layout; auxiliary units/flags)
+        yield MIBIBTable(self, "table2")
+        # 0x1800: footer/checksum header
+        yield MIBIBFooter(self, "footer")
+        if MIBIB_BLOCK_PREFIX_SIZE < self._block_size:
+            yield RawBytes(self, "padding", self._block_size - MIBIB_BLOCK_PREFIX_SIZE)
+
+
+class MIBIBFile(Parser):
+    """Qualcomm MIBIB partition-table image (one or two copies per file)."""
+
+    endian = LITTLE_ENDIAN
+    PARSER_TAGS = {
+        "id": "mibib",
+        "category": "misc",
+        "file_ext": ("mib", "mibib", "bin"),
+        "magic": ((MIBIB_HEADER_MAGIC, 0),),
+        "min_size": MIBIB_BLOCK_PREFIX_SIZE * 8,
+        "description": "Qualcomm MIBIB partition table",
+    }
+
+    def validate(self):
+        if self.stream.readBytes(0, len(MIBIB_HEADER_MAGIC)) != MIBIB_HEADER_MAGIC:
+            return "Invalid MIBIB header magic"
+        if self.stream.size < MIBIB_BLOCK_PREFIX_SIZE * 8:
+            return "MIBIB image is too small"
+        return True
+
+    def createFields(self) -> GeneratorType:
+        total = self.stream.size // 8
+        data = self.stream.readBytes(0, total)
+
+        offsets: list[int] = []
+        pos = 0
+        while True:
+            idx = data.find(MIBIB_HEADER_MAGIC, pos)
+            if idx < 0:
+                break
+            if (
+                idx + MIBIB_BLOCK_PREFIX_SIZE <= total
+                and data[idx + MIBIB_PAGE_SIZE : idx + MIBIB_PAGE_SIZE + 8]
+                == MIBIB_PART_TABLE_MAGIC
+                and data[idx + 2 * MIBIB_PAGE_SIZE : idx + 2 * MIBIB_PAGE_SIZE + 8]
+                == MIBIB_AUX_TABLE_MAGIC
+            ):
+                offsets.append(idx)
+            pos = idx + 1
+
+        if not offsets:
+            raise ParserError("Invalid MIBIB: no complete MIBIB block found")
+        if offsets[0] > 0:
+            yield RawBytes(self, "padding", offsets[0])
+
+        for i, off in enumerate(offsets):
+            end = offsets[i + 1] if i + 1 < len(offsets) else total
+            yield MIBIBBlock(self, "block[]", end - off)
+
+
+PARSERS: dict[str, Callable[..., Field]] = {
     "asn1tlv":  ASN1TLVParser,
     "asn1": asn1.ASN1File,
     "elf": elf.ElfFile,
+    "mibib": MIBIBFile,
 }
 
 FIELDS: dict[str, type[Field]] = {
@@ -567,7 +735,8 @@ def _hsl_to_rgb(h: float, s: float, l: float) -> tuple[int, int, int]:
         return p
 
     if s == 0:
-        return (int(l * 255),) * 3  # type: ignore[return-value]
+        value = int(l * 255)
+        return value, value, value
     q = l * (1 + s) if l < 0.5 else l + s - l * s
     p = 2 * l - q
     return (
@@ -1168,7 +1337,7 @@ def _load_data(args: argparse.Namespace) -> bytes:
     return data
 
 
-def _create_parser(args: argparse.Namespace, field: Field) -> Parser:
+def _create_parser(args: argparse.Namespace, field: type[Field]) -> type[Parser]:
     class WrapperParser(Parser):
         endian = LITTLE_ENDIAN
         def createFields(self) -> GeneratorType:
